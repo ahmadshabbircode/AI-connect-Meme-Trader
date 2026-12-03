@@ -1,5 +1,5 @@
-"""AI-connect Meme Trader V6.1 - read-only Solana token intelligence."""
-import os, time, json, asyncio, logging, threading
+"""AI-connect Meme Trader V6.2 - read-only Solana token intelligence."""
+import os, time, json, asyncio, logging, threading, random
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
@@ -25,6 +25,17 @@ LOCK = threading.RLock()
 SEEN_LOCK = threading.Lock()
 SEEN = set()
 SESSION = requests.Session()
+# Keep RPC load gentle on free-tier endpoints. Requests are paced and limited
+# globally across scanner worker threads.
+RPC_MAX_CONCURRENT = max(1, min(4, int(os.getenv("RPC_MAX_CONCURRENT", "2"))))
+RPC_MIN_INTERVAL = max(0.0, float(os.getenv("RPC_MIN_INTERVAL_MS", "250")) / 1000.0)
+RPC_BATCH_SIZE = max(1, min(10, int(os.getenv("HOLDER_RPC_BATCH_SIZE", "5"))))
+RPC_SEMAPHORE = threading.BoundedSemaphore(RPC_MAX_CONCURRENT)
+RPC_PACE_LOCK = threading.Lock()
+RPC_LAST_REQUEST = 0.0
+HOLDER_CACHE_TTL = max(60, int(os.getenv("HOLDER_CACHE_TTL_SECONDS", "900")))
+HOLDER_CACHE = {}
+HOLDER_CACHE_LOCK = threading.Lock()
 
 
 def now(): return datetime.now(timezone.utc).isoformat()
@@ -67,21 +78,39 @@ def update_status(**changes):
 
 
 def rpc_call(method, params, attempts=4):
+    """Call the configured RPC without leaking its credential-bearing URL."""
+    global RPC_LAST_REQUEST
     payload = {"jsonrpc":"2.0", "id":1, "method":method, "params":params}
     last = None
     for attempt in range(attempts):
         try:
-            response = SESSION.post(RPC, json=payload, timeout=TIMEOUT)
-            if response.status_code == 429 or response.status_code >= 500:
-                raise requests.HTTPError(f"RPC HTTP {response.status_code}")
-            response.raise_for_status()
+            with RPC_SEMAPHORE:
+                with RPC_PACE_LOCK:
+                    wait = RPC_MIN_INTERVAL - (time.monotonic() - RPC_LAST_REQUEST)
+                    if wait > 0:
+                        time.sleep(wait)
+                    RPC_LAST_REQUEST = time.monotonic()
+                response = SESSION.post(RPC, json=payload, timeout=TIMEOUT)
+            # Avoid requests' default HTTPError text because it includes the full
+            # endpoint URL, which contains the QuickNode credential.
+            if response.status_code >= 400:
+                raise RuntimeError(f"RPC HTTP {response.status_code}")
             body = response.json()
-            if body.get("error"): raise RuntimeError(str(body["error"]))
+            if body.get("error"):
+                err = body["error"]
+                code = err.get("code") if isinstance(err, dict) else None
+                message = err.get("message", "RPC error") if isinstance(err, dict) else "RPC error"
+                raise RuntimeError(f"RPC error {code}: {message}")
             return body.get("result")
         except Exception as exc:
             last = exc
-            if attempt < attempts - 1: time.sleep(min(8, 1.5 * (2 ** attempt)))
-    raise RuntimeError(str(last))
+            # A 413 is a request-size issue; retrying the same payload cannot help.
+            if "413" in str(exc):
+                break
+            if attempt < attempts - 1:
+                delay = min(10.0, 1.5 * (2 ** attempt)) + random.uniform(0, 0.35)
+                time.sleep(delay)
+    raise RuntimeError(str(last or "RPC request failed"))
 
 
 def authority_data(mint):
@@ -102,36 +131,72 @@ def authority_data(mint):
         return None, None, str(exc)
 
 
+def _fetch_account_batch(addresses):
+    """Fetch a small group of token accounts; split further if provider says 413."""
+    if not addresses:
+        return []
+    try:
+        result = rpc_call("getMultipleAccounts", [addresses, {"encoding":"jsonParsed", "commitment":"confirmed"}])
+        return (result or {}).get("value") or []
+    except Exception as exc:
+        if "413" in str(exc) and len(addresses) > 1:
+            middle = max(1, len(addresses) // 2)
+            return _fetch_account_batch(addresses[:middle]) + _fetch_account_batch(addresses[middle:])
+        raise
+
+
 def holder_data(mint):
-    """Estimate concentration from the largest 20 token accounts; unknown on RPC failure."""
+    """Estimate top-10 owner concentration with small RPC batches and short cache."""
+    now_mono = time.monotonic()
+    with HOLDER_CACHE_LOCK:
+        cached = HOLDER_CACHE.get(mint)
+        if cached and now_mono - cached[0] < HOLDER_CACHE_TTL:
+            # Return a JSON-safe copy so callers cannot mutate the cache.
+            return json.loads(json.dumps(cached[1]))
     try:
         largest = rpc_call("getTokenLargestAccounts", [mint, {"commitment":"confirmed"}])
         values = ((largest or {}).get("value") or [])
-        if not values: return None, [], "No largest token accounts returned"
-        addresses = [x.get("address") for x in values if x.get("address")]
-        accounts_result = rpc_call("getMultipleAccounts", [addresses, {"encoding":"jsonParsed", "commitment":"confirmed"}])
-        accounts = (accounts_result or {}).get("value") or []
-        supply_result = rpc_call("getTokenSupply", [mint, {"commitment":"confirmed"}])
-        supply_info = (supply_result or {}).get("value") or {}
-        total_supply = int(supply_info.get("amount") or 0)
-        if total_supply <= 0: return None, [], "Token supply unavailable"
-        by_owner = {}
-        for entry, account in zip(values, accounts):
-            try:
-                info = (((account or {}).get("data") or {}).get("parsed") or {}).get("info") or {}
-                owner = info.get("owner")
-                amount = int(((info.get("tokenAmount") or {}).get("amount")) or ((entry.get("amount")) or 0))
-                if owner: by_owner[owner] = by_owner.get(owner, 0) + amount
-            except Exception: continue
-        if not by_owner: return None, [], "Owner addresses unavailable in parsed RPC response"
-        ranked = sorted(by_owner.items(), key=lambda kv: kv[1], reverse=True)
-        top10_sum = sum(amount for _, amount in ranked[:10])
-        pct = round((top10_sum / total_supply) * 100, 4)
-        holders = [{"owner": owner, "estimated_percent": round(amount / total_supply * 100, 4)} for owner, amount in ranked[:10]]
-        return pct, holders, "Estimate based on largest token accounts returned by RPC; not a complete holder census"
+        if not values:
+            result = (None, [], "No largest token accounts returned")
+        else:
+            addresses = [x.get("address") for x in values[:20] if x.get("address")]
+            accounts = []
+            for offset in range(0, len(addresses), RPC_BATCH_SIZE):
+                accounts.extend(_fetch_account_batch(addresses[offset:offset + RPC_BATCH_SIZE]))
+            supply_result = rpc_call("getTokenSupply", [mint, {"commitment":"confirmed"}])
+            supply_info = (supply_result or {}).get("value") or {}
+            total_supply = int(supply_info.get("amount") or 0)
+            if total_supply <= 0:
+                result = (None, [], "Token supply unavailable")
+            else:
+                by_owner = {}
+                for entry, account in zip(values[:len(accounts)], accounts):
+                    try:
+                        info = (((account or {}).get("data") or {}).get("parsed") or {}).get("info") or {}
+                        owner = info.get("owner")
+                        amount = int(((info.get("tokenAmount") or {}).get("amount")) or (entry.get("amount") or 0))
+                        if owner:
+                            by_owner[owner] = by_owner.get(owner, 0) + amount
+                    except Exception:
+                        continue
+                if not by_owner:
+                    result = (None, [], "Owner addresses unavailable in parsed RPC response")
+                else:
+                    ranked = sorted(by_owner.items(), key=lambda kv: kv[1], reverse=True)
+                    top10_sum = sum(amount for _, amount in ranked[:10])
+                    pct = round((top10_sum / total_supply) * 100, 4)
+                    holders = [{"owner": owner, "estimated_percent": round(amount / total_supply * 100, 4)} for owner, amount in ranked[:10]]
+                    result = (pct, holders, "Estimate based on largest token accounts returned by RPC; not a complete holder census")
+        with HOLDER_CACHE_LOCK:
+            HOLDER_CACHE[mint] = (time.monotonic(), result)
+        return result
     except Exception as exc:
         logging.warning("Holder check failed for %s: %s", mint, exc)
-        return None, [], str(exc)
+        result = (None, [], str(exc))
+        # Briefly cache failures to prevent hammering a rate-limited endpoint.
+        with HOLDER_CACHE_LOCK:
+            HOLDER_CACHE[mint] = (time.monotonic(), result)
+        return result
 
 
 def watchlist_data(holders):
@@ -277,7 +342,7 @@ def periodic_refresh():
 def start():
     os.makedirs(DATA_DIR, exist_ok=True)
     update_status(scanner="starting", pumpportal="connecting", watched_wallet_count=len([x for x in os.getenv("SMART_MONEY_WALLETS", "").split(",") if x.strip()]))
-    logging.info("Starting read-only V6.1 scanner; DB=%s; RPC=%s", DB, RPC)
+    logging.info("Starting read-only V6.2 scanner; DB=%s; RPC provider configured=%s; RPC batch size=%s; RPC concurrency=%s", DB, bool(os.getenv("SOLANA_RPC_URL")), RPC_BATCH_SIZE, RPC_MAX_CONCURRENT)
     threading.Thread(target=periodic_refresh, daemon=True).start()
     asyncio.run(run_listener())
 
