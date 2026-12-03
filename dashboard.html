@@ -1,31 +1,145 @@
-<!DOCTYPE html>
-<html lang="en">
+<!DOCTYPE html><html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI-connect Meme Trader V7.1</title>
-
 <style>
 *{box-sizing:border-box}
-body{margin:0;background:#101522;color:#eef2ff;font-family:Arial,sans-serif}
-header{background:#182238;padding:20px;text-align:center}
-h1{margin:0;color:#55d6a5;font-size:23px}
-.sub{color:#aab6ca;font-size:13px;margin-top:7px}
-main{max-width:1100px;margin:auto;padding:15px}
-.warning{background:#392c19;color:#ffd98b;padding:13px;border-radius:9px;font-size:13px;margin-bottom:15px}
-.status{padding:12px;background:#1b2940;border-radius:8px;margin-bottom:15px;font-size:13px}
-.filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-bottom:12px}
-input,select,button{width:100%;padding:12px;border-radius:7px;border:1px solid #35445e;background:#1b2940;color:white;font-size:14px}
-button{background:#087f62;border:0;font-weight:bold;cursor:pointer}
-.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:9px;margin:15px 0}
-.stat{background:#1b2940;padding:13px;border-radius:8px;text-align:center}
-.stat b{display:block;font-size:21px;color:#55d6a5}
-.stat span{font-size:12px;color:#aab6ca}
-.count{color:#aab6ca;margin:12px 0;font-size:13px}
-.card{background:#1b2940;border:1px solid #35445e;border-radius:10px;padding:14px;margin-bottom:13px}
-.top{display:flex;justify-content:space-between;gap:10px}
-.name{font-size:17px;font-weight:bold;overflow-wrap:anywhere}
-.symbol{color:#aab6ca;font-size:13px;margin-top:5px}
-.score{font-size:20px;font-weight:bold;color:#55d6a5;white-space:nowrap}
-.badges{display:flex;flex-wrap:wrap;gap:7px;margin:12px 0}
-.badge{background:#293a55;padding:6px 9px;border
+body{margin:0;background:#101522;color:#eef2ff;font-family:Arial}
+header{text-align:center;background:#182238;padding:20px}
+h1{color:#55d6a5;font-size:22px;margin:0}
+.sub{color:#aab6ca;font-size:12px;margin-top:7px}
+main{max-width:1000px;margin:auto;padding:14px}
+.warning{background:#392c19;color:#ffd98b;padding:12px;border-radius:8px;font-size:12px}
+.status,.stat,.card{background:#1b2940;padding:13px;border-radius:8px;margin:10px 0}
+.filters{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+input,select,button{width:100%;padding:12px;background:#1b2940;color:white;border:1px solid #35445e;border-radius:7px}
+button{background:#087f62;border:0;margin-top:9px}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.stat{text-align:center;margin:0}
+.stat b{display:block;color:#55d6a5;font-size:21px}
+.stat small{color:#aab6ca}
+.card{border:1px solid #35445e;overflow-wrap:anywhere}
+.top{display:flex;justify-content:space-between;gap:8px}
+.name{font-weight:bold;font-size:17px}
+.score{color:#55d6a5;font-size:20px}
+.badges{margin:12px 0;display:flex;flex-wrap:wrap;gap:6px}
+.badge{background:#293a55;padding:6px;border-radius:5px;font-size:11px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+.item{background:#141e30;padding:9px;border-radius:6px;font-size:13px;overflow-wrap:anywhere}
+.item small{display:block;color:#aab6ca;margin-bottom:4px}
+h3{color:#55d6a5;font-size:13px;margin:16px 0 8px}
+.flags{color:#ffd98b;font-size:12px;line-height:1.6}
+a{color:#55d6a5}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;background:#101522;padding:10px;max-height:300px;overflow:auto}
+.empty{text-align:center;padding:20px;color:#aab6ca;background:#1b2940;border-radius:8px}
+footer{text-align:center;color:#8492a9;font-size:11px;padding:20px}
+</style>
+</head>
+<body>
+<header>
+<h1>AI-connect Meme Trader</h1>
+<div class="sub">Solana Token Intelligence Dashboard V7.1</div>
+<div class="sub">READ-ONLY MONITORING SYSTEM</div>
+</header>
+<main>
+<div class="warning">⚠️ Risk warning: Scores are automated estimates, not proof of safety or financial advice. Unknown data is not verified.</div>
+<div class="status" id="status">Connecting to backend...</div>
+<div class="filters">
+<input id="search" placeholder="Search name, symbol or mint">
+<select id="decision">
+<option value="">All decisions</option>
+<option>BLOCK</option><option>LOW CONFIDENCE</option><option>PENDING</option><option>WATCH</option><option>REVIEW</option>
+</select>
+<select id="dex">
+<option value="">All DEX statuses</option>
+<option value="verified_pair">Verified pair</option>
+<option value="pending_pair">Pending pair</option>
+</select>
+<input id="minimum" type="number" min="0" max="100" placeholder="Minimum score">
+</div>
+<button onclick="load()">↻ Refresh tokens</button>
+<div class="stats">
+<div class="stat"><b id="total">0</b><small>Total tokens</small></div>
+<div class="stat"><b id="blocked">0</b><small>Blocked</small></div>
+<div class="stat"><b id="verified">0</b><small>Verified pairs</small></div>
+<div class="stat"><b id="pending">0</b><small>Pending pairs</small></div>
+</div>
+<p id="count">Waiting for data...</p>
+<div id="tokens"><div class="empty">Loading tokens...</div></div>
+<footer>AI-connect Meme Trader V7.1<br>Read-only. No wallet connection, signing, swaps or automatic trading.</footer>
+</main>
+<script>
+"use strict";
+let tokens=[];
+const $=id=>document.getElementById(id);
+const get=(o,p,d="Unknown")=>{let v=p.split(".").reduce((a,k)=>a==null?undefined:a[k],o);return v==null?d:v};
+const esc=v=>String(v==null?"Unknown":v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt=v=>v==null||v===""?"Unknown":Number.isFinite(Number(v))?Number(v).toLocaleString("en-US",{maximumFractionDigits:2}):"Unknown";
+const pct=v=>v==null?"Unknown":fmt(v)+"%";
+const money=v=>v==null?"Unknown":"$"+fmt(v);
+const score=t=>Number(get(t,"scoring.total",0))||0;
+const dec=t=>String(get(t,"scoring.decision","PENDING")).toUpperCase();
+const dex=t=>get(t,"dex_status","");
+function link(url){
+try{let u=new URL(url);if(u.protocol==="https:"&&u.hostname==="dexscreener.com"&&u.pathname.startsWith("/solana/"))return '<p><a target="_blank" rel="noopener" href="'+esc(u.href)+'">Open on DEX Screener ↗</a></p>'}catch(e){}
+return "";
+}
+function card(t){
+let flags=get(t,"scoring.flags",[]);
+let flag=Array.isArray(flags)&&flags.length?flags.map(x=>"<div>• "+esc(x)+"</div>").join(""):"No risk flags reported.";
+let json=esc(JSON.stringify(t,null,2));
+return `<div class="card">
+<div class="top"><div><div class="name">${esc(get(t,"base_name",get(t,"name","Unknown token")))}</div><small>${esc(get(t,"symbol",""))}</small></div><div class="score">${score(t)}/100</div></div>
+<div class="badges"><span class="badge">${esc(dec(t))}</span><span class="badge">DEX: ${esc(dex(t))}</span></div>
+<h3>MARKET INFORMATION</h3><div class="grid">
+<div class="item"><small>Market Cap</small>${money(get(t,"market_cap",null))}</div>
+<div class="item"><small>Liquidity</small>${money(get(t,"liquidity_usd",null))}</div>
+<div class="item"><small>1H Volume</small>${money(get(t,"volume_1h",null))}</div>
+<div class="item"><small>Buys / Sells</small>${fmt(get(t,"buys_1h",null))} / ${fmt(get(t,"sells_1h",null))}</div>
+</div>
+<h3>SECURITY INFORMATION</h3><div class="grid">
+<div class="item"><small>Top 10 holders</small>${pct(get(t,"top10_pct",null))}</div>
+<div class="item"><small>Raw Top 10</small>${pct(get(t,"raw_top10_pct",null))}</div>
+<div class="item"><small>RugCheck</small>${esc(get(t,"rugcheck_status",get(t,"rugcheck.status")))}</div>
+<div class="item"><small>Smart Money</small>${esc(get(t,"smart_money_status",get(t,"smart_money.status")))}</div>
+<div class="item"><small>Mint Authority</small>${esc(get(t,"mint_authority"))}</div>
+<div class="item"><small>Freeze Authority</small>${esc(get(t,"freeze_authority"))}</div>
+</div>
+<h3>TOKEN MINT</h3><div class="item">${esc(get(t,"mint"))}</div>
+${link(get(t,"url",""))}
+<h3>RISK FLAGS</h3><div class="flags">${flag}</div>
+<details><summary>Complete token JSON</summary><pre>${json}</pre></details>
+</div>`;
+}
+function filter(){
+let q=$("search").value.toLowerCase().trim(),d=$("decision").value,x=$("dex").value,min=Number($("minimum").value||0);
+let list=tokens.filter(t=>(!q||[get(t,"base_name",""),get(t,"symbol",""),get(t,"mint","")].join(" ").toLowerCase().includes(q))&&(!d||dec(t)===d)&&(!x||dex(t)===x)&&score(t)>=min);
+$("count").textContent="Showing "+list.length+" of "+tokens.length+" tokens";
+$("tokens").innerHTML=list.length?list.map(card).join(""):'<div class="empty">No matching tokens.</div>';
+}
+async function load(){
+$("status").textContent="Connecting to backend...";
+try{
+let r=await fetch("/tokens",{cache:"no-store"});
+if(!r.ok)throw Error("HTTP "+r.status);
+let data=await r.json();
+if(!Array.isArray(data))throw Error("Unexpected API response");
+tokens=data;
+$("total").textContent=data.length;
+$("blocked").textContent=data.filter(t=>dec(t)==="BLOCK").length;
+$("verified").textContent=data.filter(t=>dex(t)==="verified_pair").length;
+$("pending").textContent=data.filter(t=>dex(t)==="pending_pair").length;
+$("status").textContent="🟢 Backend connected | "+new Date().toLocaleTimeString();
+filter();
+}catch(e){
+$("status").textContent="🔴 API error: "+e.message;
+$("tokens").innerHTML='<div class="empty">Unable to load tokens. Try refresh.</div>';
+}
+}
+["search","decision","dex","minimum"].forEach(id=>$(id).addEventListener(id==="search"||id==="minimum"?"input":"change",filter));
+load();
+setInterval(load,15000);
+</script>
+</body>
+</html>
