@@ -1,1 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI-connect Meme Trader V7</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101522;color:#eef2ff;font-family:Arial,sans-serif}
+header{background:#182238;padding:20px;text-align:center}
+h1{margin:0;color:#55d6a5;font-size:23px}
+.sub{color:#aab6ca;font-size:13px;margin-top:7px}
+main{max-width:1100px;margin:auto;padding:15px}
+.warning{background:#392c19;color:#ffd98b;padding:12px;border-radius:9px;font-size:13px;margin-bottom:15px}
+.status{padding:10px;background:#1b2940;border-radius:8px;margin-bottom:15px;font-size:13px}
+.filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-bottom:15px}
+input,select,button{width:100%;padding:12px;border-radius:7px;border:1px solid #35445e;background:#1b2940;color:white;font-size:14px}
+button{background:#087f62;border:0;font-weight:bold;cursor:pointer}
+.count{color:#aab6ca;margin:12px 0;font-size:13px}
+.card{background:#1b2940;border:1px solid #35445e;border-radius:10px;padding:14px;margin-bottom:12px}
+.top{display:flex;justify-content:space-between;gap:10px}
+.name{font-size:17px;font-weight:bold;overflow-wrap:anywhere}
+.symbol{color:#aab6ca;font-size:13px;margin-top:4px}
+.score{font-size:19px;font-weight:bold;color:#55d6a5;white-space:nowrap}
+.meta{display:flex;flex-wrap:wrap;gap:7px;margin:12px 0}
+.badge{background:#293a55;padding:6px 9px;border-radius:6px;font-size:12px}
+.details{display:none;background:#111b2d;padding:12px;border-radius:7px;margin-top:10px;font-size:12px;overflow-wrap:anywhere;white-space:pre-wrap}
+.card button{margin-top:5px}
+small{color:#aab6ca}
+@media(min-width:650px){.filters{grid-template-columns:repeat(4,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<header>
+<h1>AI-connect Meme Trader V7</h1>
+<div class="sub">Solana token intelligence · Read-only scanner</div>
+</header>
 
+<main>
+<div class="warning">
+⚠️ Risk warning: Scores are automated estimates, not guarantees.
+Unknown or pending information does NOT mean a token is safe.
+This dashboard does not provide buy or sell signals.
+</div>
+
+<div class="status" id="status">Connecting to scanner...</div>
+
+<div class="filters">
+<input id="search" placeholder="Search name, symbol or mint">
+<input id="minScore" type="number" min="0" max="100" value="0" placeholder="Minimum score">
+<select id="decision">
+<option value="">All decisions</option>
+<option value="SAFE">SAFE</option>
+<option value="CAUTION">CAUTION</option>
+<option value="BLOCK">BLOCK</option>
+<option value="UNKNOWN">Unknown / not set</option>
+</select>
+<select id="dex">
+<option value="">All DEX statuses</option>
+<option value="verified">Verified</option>
+<option value="pending">Pending</option>
+<option value="unknown">Unknown</option>
+</select>
+</div>
+
+<button onclick="loadData()">↻ Refresh tokens</button>
+<div class="count" id="count">Loading tokens...</div>
+<div id="tokens"></div>
+</main>
+
+<script>
+let allTokens=[];
+
+function value(obj, paths, fallback="Unknown"){
+ for(const path of paths){
+  let v=obj;
+  for(const key of path.split(".")){
+   v=v?.[key];
+  }
+  if(v!==undefined && v!==null && v!=="") return v;
+ }
+ return fallback;
+}
+
+function safeText(v){
+ return String(v ?? "Unknown");
+}
+
+function scoreOf(t){
+ return Number(value(t,["scoring.total","score","total_score"],0)) || 0;
+}
+
+function decisionOf(t){
+ return String(value(t,["decision","scoring.decision","risk.decision"],"UNKNOWN")).toUpperCase();
+}
+
+function dexOf(t){
+ return String(value(t,["dex_status","dex.status"],"unknown")).toLowerCase();
+}
+
+async function loadData(){
+ const status=document.getElementById("status");
+ status.textContent="Checking backend and loading tokens...";
+ try{
+  const health=await fetch("/health",{cache:"no-store"});
+  if(!health.ok) throw new Error("Backend health check failed");
+  const healthData=await health.json();
+
+  const response=await fetch("/tokens",{cache:"no-store"});
+  if(!response.ok) throw new Error("Token API returned HTTP "+response.status);
+  const data=await response.json();
+
+  allTokens=Array.isArray(data)?data:[];
+  status.textContent="🟢 Backend connected · "+safeText(healthData.version)+" · Read-only mode";
+  render();
+ }catch(e){
+  status.textContent="🔴 Connection error: "+e.message;
+  document.getElementById("count").textContent="Could not load tokens.";
+  document.getElementById("tokens").innerHTML="";
+ }
+}
+
+function render(){
+ const query=document.getElementById("search").value.toLowerCase().trim();
+ const min=Math.max(0,Number(document.getElementById("minScore").value)||0);
+ const decision=document.getElementById("decision").value;
+ const dex=document.getElementById("dex").value;
+
+ const filtered=allTokens.filter(t=>{
+  const name=safeText(value(t,["base_name","name","token_name"],"")).toLowerCase();
+  const symbol=safeText(t.symbol||"").toLowerCase();
+  const mint=safeText(t.mint||"").toLowerCase();
+  const d=decisionOf(t);
+  const dx=dexOf(t);
+
+  const matchesSearch=!query || name.includes(query)||symbol.includes(query)||mint.includes(query);
+  const matchesDecision=!decision || (decision==="UNKNOWN" ? d==="UNKNOWN" : d===decision);
+  const matchesDex=!dex ||
+   (dex==="verified" ? dx.includes("verified") :
+    dex==="pending" ? dx.includes("pending") :
+    dx==="unknown" || dx==="");
+  return matchesSearch && scoreOf(t)>=min && matchesDecision && matchesDex;
+ });
+
+ filtered.sort((a,b)=>scoreOf(b)-scoreOf(a));
+ document.getElementById("count").textContent=
+  "Showing "+filtered.length+" of "+allTokens.length+" tokens";
+
+ const box=document.getElementById("tokens");
+ box.innerHTML="";
+
+ if(!filtered.length){
+  box.textContent="No matching tokens found.";
+  return;
+ }
+
+ filtered.forEach((t,index)=>{
+  const name=value(t,["base_name","name","token_name"],"Pending metadata");
+  const symbol=value(t,["symbol"],"—");
+  const mint=value(t,["mint"],"Unknown");
+  const dexStatus=value(t,["dex_status","dex.status"],"Unknown");
+  const decision=decisionOf(t);
+  const score=scoreOf(t);
+  const liquidity=value(t,["liquidity_usd","dex.liquidity.usd","dex_liquidity"],"Unknown");
+  const concentration=value(t,["top10_concentration","holders.top10_concentration","holder_diagnostics.top10_concentration"],"Unknown");
+
+  const card=document.createElement("div");
+  card.className="card";
+
+  const top=document.createElement("div");
+  top.className="top";
+
+  const title=document.createElement("div");
+  const nameEl=document.createElement("div");
+  nameEl.className="name";
+  nameEl.textContent=name;
+  const symbolEl=document.createElement("div");
+  symbolEl.className="symbol";
+  symbolEl.textContent=symbol;
+  title.append(nameEl,symbolEl);
+
+  const scoreEl=document.createElement("div");
+  scoreEl.className="score";
+  scoreEl.textContent=score+"/100";
+
+  top.append(title,scoreEl);
+  card.append(top);
+
+  const badges=document.createElement("div");
+  badges.className="meta";
+  [ "Decision: "+decision, "DEX: "+dexStatus,
+    "Liquidity: "+liquidity,
+    "Top 10: "+concentration
+  ].forEach(text=>{
+   const badge=document.createElement("span");
+   badge.className="badge";
+   badge.textContent=text;
+   badges.append(badge);
+  });
+  card.append(badges);
+
+  const mintEl=document.createElement("small");
+  mintEl.textContent="Mint: "+mint;
+  card.append(mintEl);
+
+  const button=document.createElement("button");
+  button.textContent="View full token details";
+  const details=document.createElement("pre");
+  details.className="details";
+  details.textContent=JSON.stringify(t,null,2);
+  button.onclick=()=>{
+   details.style.display=details.style.display==="block"?"none":"block";
+  };
+  card.append(button,details);
+  box.append(card);
+ });
+}
+
+["search","minScore","decision","dex"].forEach(id=>{
+ document.getElementById(id).addEventListener("input",render);
+ document.getElementById(id).addEventListener("change",render);
+});
+
+loadData();
+</script>
+</body>
+</html>
