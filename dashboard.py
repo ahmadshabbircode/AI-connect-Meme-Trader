@@ -3,9 +3,9 @@ import pandas as pd
 import streamlit as st
 from scanner import load_db
 
-st.set_page_config(page_title="AI-connect Meme Trader V6.3", layout="wide")
-st.title("🚀 AI-connect Meme Trader V6.3")
-st.caption("Read-only Solana intelligence • holder-account classification • liquidity/timestamp diagnostics • no trading/signing")
+st.set_page_config(page_title="AI-connect Meme Trader V6.4", layout="wide")
+st.title("🚀 AI-connect Meme Trader V6.4")
+st.caption("Read-only Solana intelligence • owner-account classification • Pump.fun curve/graduation checks • liquidity diagnostics • no trading/signing")
 
 def read_status():
     path=os.path.join(os.path.dirname(__file__),"data","scanner_status.json")
@@ -28,7 +28,7 @@ data=[x for x in data if (x.get("scoring") or {}).get("total",0)>=minimum]
 data.sort(key=lambda x:(x.get("scoring") or {}).get("total",0),reverse=True)
 if not data: st.warning("No token records yet. Confirm scanner status and refresh.")
 else:
-    rows=[{"Score":(x.get("scoring") or {}).get("total",0),"Decision":(x.get("scoring") or {}).get("decision"),"DEX":x.get("dex_status"),"Token":x.get("base_name"),"Symbol":x.get("symbol"),"Liquidity $":x.get("liquidity_usd"),"Volume 1h $":x.get("volume_h1"),"Top 10 identified owners %":x.get("top10_pct"),"Holder status":x.get("holder_data_status"),"Mint":x.get("mint")} for x in data]
+    rows=[{"Score":(x.get("scoring") or {}).get("total",0),"Decision":(x.get("scoring") or {}).get("decision"),"DEX":x.get("dex_status"),"Token":x.get("base_name"),"Symbol":x.get("symbol"),"Liquidity $":x.get("liquidity_usd"),"Volume 1h $":x.get("volume_h1"),"Top 10 identified owners %":x.get("top10_pct"),"Holder status":x.get("holder_data_status"),"Curve":x.get("bonding_curve_status"),"Liquidity status":x.get("liquidity_status"),"Mint":x.get("mint")} for x in data]
     st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
     selected=st.selectbox("Inspect token",[x.get("mint") for x in data if x.get("mint")])
     item=next(x for x in data if x.get("mint")==selected)
@@ -42,6 +42,12 @@ else:
     st.caption(f'Holder sample: {item.get("holder_accounts_checked",0)} / {item.get("holder_accounts_expected",0)} largest token accounts checked. This is not a complete holder census or beneficial-owner analysis.')
     if item.get("pair_linked_accounts"):
         st.warning("Some sampled holder accounts directly match the DEX pair address. This does not identify every pool vault or protocol-controlled account.")
+    st.write("**Pump.fun curve and graduation diagnostics**")
+    st.json({"Pump.fun API status":item.get("pumpfun_api_status"),"Bonding curve status":item.get("bonding_curve_status"),"Graduation status":item.get("graduation_status"),"Reported Pump.fun pool":item.get("pumpfun_pool_address"),"DEX pair matches Pump.fun pool":item.get("pumpfun_pool_pair_match"),"API error":item.get("pumpfun_api_error")})
+    st.caption("Pump.fun API metadata is best-effort and may be unavailable or stale. Unknown is not treated as graduated or safe.")
+    st.write("**Liquidity validation**")
+    st.json({"DEX liquidity status":item.get("liquidity_status"),"USD liquidity reported":item.get("liquidity_usd"),"Base liquidity":item.get("liquidity_base"),"Quote liquidity":item.get("liquidity_quote"),"Pair labels":item.get("pair_labels")})
+    st.caption("DEX liquidity is provider-reported and does not guarantee executable depth or that a swap can complete.")
     if item.get("dex_status")!="verified_pair": st.info("Token saved, but DEX Screener has not verified a Solana pair. Market metrics are pending.")
     if item.get("liquidity_usd") is not None and float(item.get("liquidity_usd") or 0)<=0: st.error("DEX reports zero USD liquidity. A verified pair does not guarantee usable liquidity.")
     if item.get("pair_timestamp_status")=="future_or_invalid": st.error("DEX pair creation timestamp is future/invalid. Token age is not trusted.")

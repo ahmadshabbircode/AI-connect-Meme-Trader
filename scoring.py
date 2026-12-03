@@ -1,4 +1,4 @@
-"""Conservative transparent V6.3 heuristic. Not a prediction or investment advice."""
+"""Conservative transparent V6.4 heuristic. Not a prediction or investment advice."""
 def score_token(token: dict) -> dict:
     security, flags = 0, []
     mint, freeze = token.get("mint_authority"), token.get("freeze_authority")
@@ -31,6 +31,10 @@ def score_token(token: dict) -> dict:
     if token.get("liquidity_usd") is not None and float(token.get("liquidity_usd") or 0) <= 0:
         flags.append("DEX reports zero USD liquidity; do not assume the pair is tradable")
     if token.get("pair_timestamp_status") == "future_or_invalid": flags.append("DEX pair timestamp is future/invalid; token age is untrusted")
+    if token.get("liquidity_status") == "missing": flags.append("DEX liquidity field missing; liquidity is unverified")
+    if token.get("bonding_curve_status") == "active_bonding_curve_reported": flags.append("Pump.fun API reports active bonding curve; verify on-chain")
+    elif token.get("bonding_curve_status") == "unknown": flags.append("Pump.fun bonding-curve status unknown")
+    if token.get("graduation_status") == "graduated_reported": flags.append("Pump.fun API reports graduation; migrated pool still needs liquidity verification")
     total=security+smart+holder_score+organic+narrative+graduation
     decision="BLOCK" if severe else ("REVIEW" if total>=65 else "LOW CONFIDENCE")
     return {"total":0 if severe else min(100,total),"components":{"security":security,"smart_money":smart,"holders":holder_score,"organic_activity":organic,"narrative":narrative,"graduation":graduation},"flags":flags+( ["RugCheck critical/danger risk reported"] if severe else [] ),"decision":decision}

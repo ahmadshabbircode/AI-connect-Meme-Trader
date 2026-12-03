@@ -1,4 +1,4 @@
-"""AI-connect Meme Trader V6.3 - read-only Solana token intelligence."""
+"""AI-connect Meme Trader V6.4 - read-only Solana token intelligence."""
 import os, time, json, asyncio, logging, threading, random
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +18,9 @@ DEX = "https://api.dexscreener.com/latest/dex/tokens/"
 RUG = "https://api.rugcheck.xyz/v1/tokens/{}/report/summary"
 RPC = os.getenv("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
 PUMPPORTAL_WS = "wss://pumpportal.fun/api/data"
+PUMPFUN_COIN_API = "https://frontend-api-v3.pump.fun/coins/{}"
+PUMPFUN_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
 TIMEOUT = float(os.getenv("HTTP_TIMEOUT_SECONDS", "15"))
 MAX_WORKERS = max(1, min(12, int(os.getenv("SCANNER_WORKERS", "4"))))
 POOL = ThreadPoolExecutor(max_workers=MAX_WORKERS)
@@ -144,6 +147,84 @@ def _is_direct_pair_link(token_account, parsed_owner, pair_address):
     return token_account == pair_address or parsed_owner == pair_address
 
 
+def classify_owner_accounts(owners):
+    """Best-effort classification of sampled owner accounts; never infer a human identity."""
+    unique = list(dict.fromkeys(x for x in owners if x))[:10]
+    result = {x: "unknown_owner_account" for x in unique}
+    for start in range(0, len(unique), 5):
+        batch = unique[start:start + 5]
+        try:
+            response = rpc_call("getMultipleAccounts", [batch, {"encoding": "base64", "commitment": "confirmed"}])
+            values = (response or {}).get("value") or []
+            if len(values) != len(batch):
+                raise RuntimeError("Owner-account classification response was incomplete")
+            for address, account in zip(batch, values):
+                if not account:
+                    result[address] = "account_not_found"
+                    continue
+                program_owner = account.get("owner")
+                if account.get("executable"):
+                    label = "executable_program_account"
+                elif program_owner == SYSTEM_PROGRAM_ID:
+                    label = "system_owned_wallet_account"
+                elif program_owner == PUMPFUN_PROGRAM_ID:
+                    label = "pump_fun_program_owned_account"
+                elif program_owner:
+                    label = "other_program_owned_account"
+                else:
+                    label = "unknown_owner_account"
+                result[address] = label
+        except Exception:
+            # Small individual requests are a fallback for providers that reject batches.
+            for address in batch:
+                try:
+                    account = _fetch_token_account(address)
+                    if not account:
+                        result[address] = "account_not_found"
+                        continue
+                    program_owner = account.get("owner")
+                    if account.get("executable"):
+                        label = "executable_program_account"
+                    elif program_owner == SYSTEM_PROGRAM_ID:
+                        label = "system_owned_wallet_account"
+                    elif program_owner == PUMPFUN_PROGRAM_ID:
+                        label = "pump_fun_program_owned_account"
+                    elif program_owner:
+                        label = "other_program_owned_account"
+                    else:
+                        label = "unknown_owner_account"
+                    result[address] = label
+                except Exception:
+                    pass
+    return result
+
+
+def pumpfun_curve_data(mint):
+    """Best-effort Pump.fun public metadata. Missing/changed API fields remain unknown."""
+    try:
+        response = SESSION.get(PUMPFUN_COIN_API.format(mint), timeout=8)
+        if response.status_code != 200:
+            return {"status": "unavailable", "bonding_curve_status": "unknown", "graduation_status": "unknown", "pool_address": None, "error": f"HTTP {response.status_code}"}
+        body = response.json()
+        returned_mint = body.get("mint") or body.get("address")
+        if returned_mint and returned_mint != mint:
+            return {"status": "unverified", "bonding_curve_status": "unknown", "graduation_status": "unknown", "pool_address": None, "error": "Pump.fun API mint did not match requested mint"}
+        complete = body.get("complete")
+        pool = body.get("raydium_pool") or body.get("pool")
+        if complete is True:
+            curve_status, graduation = "completed_or_migrated", "graduated_reported"
+        elif complete is False:
+            curve_status, graduation = "active_bonding_curve_reported", "not_graduated_reported"
+        else:
+            curve_status, graduation = "unknown", "unknown"
+        return {"status": "available", "bonding_curve_status": curve_status, "graduation_status": graduation,
+                "pool_address": pool, "pumpfun_api_complete": complete,
+                "pumpfun_market_cap_usd": body.get("usd_market_cap"),
+                "pumpfun_bonding_curve_address": body.get("bonding_curve"), "error": None}
+    except Exception as exc:
+        return {"status": "unavailable", "bonding_curve_status": "unknown", "graduation_status": "unknown", "pool_address": None, "error": str(exc)[:180]}
+
+
 def holder_data(mint, pair_address=None):
     """Estimate largest identified owners; separately report exact pair-linked accounts.
 
@@ -197,6 +278,7 @@ def holder_data(mint, pair_address=None):
                           "holders":[],"status":"partial","error":errors[0] if errors else "Incomplete account sample",
                           "accounts_checked":len(rows),"accounts_expected":len(values),"pair_linked_accounts":[]}
             else:
+                owner_classes = classify_owner_accounts([row["owner"] for row in rows])
                 by_owner={}
                 for row in rows:
                     key=row["owner"]
@@ -205,6 +287,7 @@ def holder_data(mint, pair_address=None):
                     by_owner[key]["amount"] += row["amount"]
                     by_owner[key]["pair_linked"] = by_owner[key]["pair_linked"] or row["pair_linked"]
                     by_owner[key]["token_accounts"] += 1
+                    by_owner[key]["classification"] = owner_classes.get(key, "unknown_owner_account")
                 ranked=sorted(by_owner.items(), key=lambda kv:kv[1]["amount"], reverse=True)
                 raw_top10=sum(v["amount"] for _,v in ranked[:10]) / total_supply * 100
                 # This removes only exact matches to the DEX pair address. It does not identify
@@ -214,7 +297,7 @@ def holder_data(mint, pair_address=None):
                 pair_linked=[o for o,v in ranked if v["pair_linked"]]
                 holders=[{"owner":o,"estimated_percent":round(v["amount"]/total_supply*100,4),
                           "token_accounts_in_sample":v["token_accounts"],
-                          "classification":"direct_pair_address_match" if v["pair_linked"] else "unclassified_owner"}
+                          "classification":"direct_pair_address_match" if v["pair_linked"] else v.get("classification", "unknown_owner_account")}
                          for o,v in ranked[:10]]
                 result={"top10_pct":round(ex_pair_top10,4),"raw_top10_pct":round(raw_top10,4),
                         "top10_ex_pair_linked_pct":round(ex_pair_top10,4),"holders":holders,
@@ -261,16 +344,25 @@ def dex_data(mint):
     r = SESSION.get(DEX + mint, timeout=TIMEOUT)
     r.raise_for_status()
     pairs = [p for p in (r.json().get("pairs") or []) if p.get("chainId") == "solana"]
+    # Require the queried mint to be one of the pair's two token addresses.
+    pairs = [p for p in pairs if mint in ((p.get("baseToken") or {}).get("address"), (p.get("quoteToken") or {}).get("address"))]
     if not pairs: return None
     pair = max(pairs, key=lambda p: ((p.get("liquidity") or {}).get("usd") or 0))
     tx = (pair.get("txns") or {}).get("h1") or {}
     volume = (pair.get("volume") or {}).get("h1") or 0
     buys, sells = tx.get("buys") or 0, tx.get("sells") or 0
-    liquidity = (pair.get("liquidity") or {}).get("usd") or 0
-    activity = (4 if liquidity >= 10000 else 0) + (4 if buys > sells and buys+sells >= 10 else 0) + (3 if volume > 0 and liquidity > 0 and volume/liquidity < 20 else 0) + (4 if buys+sells >= 30 else 0)
-    base = pair.get("baseToken") or {}
-    return {"pair_address":pair.get("pairAddress"), "dex_id":pair.get("dexId"), "url":pair.get("url"), "price_usd":pair.get("priceUsd"), "liquidity_usd":liquidity, "market_cap":pair.get("marketCap") or pair.get("fdv"), "volume_h1":volume, "buys_h1":buys, "sells_h1":sells, "base_name":base.get("name"), "symbol":base.get("symbol"), "created_at":pair.get("pairCreatedAt"), "organic_activity_score":min(15, activity)}
-
+    liquidity_obj = pair.get("liquidity") or {}
+    liquidity = liquidity_obj.get("usd")
+    liquidity_status = "positive_reported" if isinstance(liquidity, (int, float)) and liquidity > 0 else ("zero_reported" if liquidity == 0 else "missing")
+    activity = (4 if (liquidity or 0) >= 10000 else 0) + (4 if buys > sells and buys+sells >= 10 else 0) + (3 if volume > 0 and (liquidity or 0) > 0 and volume/(liquidity or 1) < 20 else 0) + (4 if buys+sells >= 30 else 0)
+    base, quote = pair.get("baseToken") or {}, pair.get("quoteToken") or {}
+    return {"pair_address":pair.get("pairAddress"), "dex_id":pair.get("dexId"), "url":pair.get("url"), "price_usd":pair.get("priceUsd"),
+            "liquidity_usd":liquidity, "liquidity_status":liquidity_status,
+            "liquidity_base":liquidity_obj.get("base"), "liquidity_quote":liquidity_obj.get("quote"),
+            "market_cap":pair.get("marketCap") or pair.get("fdv"), "volume_h1":volume, "buys_h1":buys, "sells_h1":sells,
+            "base_name":base.get("name"), "symbol":base.get("symbol"), "base_token_address":base.get("address"),
+            "quote_token_address":quote.get("address"), "pair_labels":pair.get("labels") or [],
+            "created_at":pair.get("pairCreatedAt"), "organic_activity_score":min(15, activity)}
 
 def guardian_messages(item):
     messages=[]
@@ -280,6 +372,10 @@ def guardian_messages(item):
     elif item.get("freeze_authority") is None: messages.append("Freeze authority could not be verified.")
     if item.get("holder_data_status") != "available": messages.append("Holder sample is incomplete or unavailable; concentration is not verified.")
     if item.get("pair_linked_accounts"): messages.append("One or more largest owners exactly match the DEX pair address; this is a direct address match, not full liquidity-pool identification.")
+    if item.get("pumpfun_api_status") != "available": messages.append("Pump.fun curve/graduation metadata is unavailable or unverified; graduation status remains unknown.")
+    if item.get("bonding_curve_status") == "active_bonding_curve_reported": messages.append("Pump.fun API reports an active bonding curve; this status is provider-reported, not independently verified on-chain.")
+    if item.get("graduation_status") == "graduated_reported": messages.append("Pump.fun API reports graduation; verify the migrated pool and liquidity separately.")
+    if item.get("liquidity_status") == "missing": messages.append("DEX liquidity field is missing; available liquidity cannot be verified.")
     if item.get("liquidity_usd") is not None and float(item.get("liquidity_usd") or 0) <= 0: messages.append("DEX reports zero or unavailable USD liquidity; a verified pair does not guarantee usable liquidity.")
     if item.get("pair_timestamp_status") == "future_or_invalid": messages.append("DEX pair creation timestamp is in the future or invalid; age data is not trusted.")
     if item.get("smart_money_data_status") == "watchlist_not_configured": messages.append("No public wallet watchlist configured; wallet overlap is not assessed.")
@@ -295,6 +391,16 @@ def enrich(mint, previous=None):
         else: item["dex_status"] = "pending_pair"
     except Exception as exc:
         item["dex_status"] = "lookup_error"; item["dex_error"] = str(exc)
+    curve = pumpfun_curve_data(mint)
+    item.update({"pumpfun_api_status":curve.get("status"), "bonding_curve_status":curve.get("bonding_curve_status"),
+                 "graduation_status":curve.get("graduation_status"), "pumpfun_pool_address":curve.get("pool_address"),
+                 "pumpfun_bonding_curve_address":curve.get("pumpfun_bonding_curve_address"),
+                 "pumpfun_market_cap_usd":curve.get("pumpfun_market_cap_usd"), "pumpfun_api_error":curve.get("error")})
+    # A DEX pair and a Pump.fun-reported pool are cross-references only; never equate them automatically.
+    if item.get("pumpfun_pool_address") and item.get("pair_address"):
+        item["pumpfun_pool_pair_match"] = item.get("pumpfun_pool_address") == item.get("pair_address")
+    else:
+        item["pumpfun_pool_pair_match"] = None
     mint_active, freeze_active, authority_error = authority_data(mint)
     item.update({"mint_authority":mint_active, "freeze_authority":freeze_active, "authority_error":authority_error})
     pair_address=item.get("pair_address")
@@ -318,7 +424,7 @@ def enrich(mint, previous=None):
         item["pair_timestamp_status"] = "future_or_invalid" if created_seconds > time.time()+300 or created_seconds <= 0 else "valid"
     except (TypeError, ValueError):
         item["pair_timestamp_status"] = "unknown"
-    item["data_note"] = "Holder concentration is an estimate from the 20 largest token accounts. Only exact matches to the DEX pair address are excluded from the ex-pair estimate; other pools, vaults, PDAs, insiders and beneficial ownership are not identified."
+    item["data_note"] = "Holder concentration is an estimate from the 20 largest token accounts. Owner-account classification is best-effort RPC metadata, not beneficial-owner identity. Only exact DEX pair-address matches are separately marked; other pools, vaults, PDAs, insiders and beneficial ownership may remain unidentified."
     item["guardian_diagnostics"] = guardian_messages(item)
     item["scoring"] = score_token(item)
     item["updated_at"] = now()
@@ -391,7 +497,7 @@ def periodic_refresh():
 def start():
     os.makedirs(DATA_DIR, exist_ok=True)
     update_status(scanner="starting", pumpportal="connecting", watched_wallet_count=len([x for x in os.getenv("SMART_MONEY_WALLETS", "").split(",") if x.strip()]))
-    logging.info("Starting read-only V6.3 scanner; DB=%s; RPC provider configured=%s; RPC batch size=%s; RPC concurrency=%s", DB, bool(os.getenv("SOLANA_RPC_URL")), RPC_BATCH_SIZE, RPC_MAX_CONCURRENT)
+    logging.info("Starting read-only V6.4 scanner; DB=%s; RPC provider configured=%s; RPC batch size=%s; RPC concurrency=%s", DB, bool(os.getenv("SOLANA_RPC_URL")), RPC_BATCH_SIZE, RPC_MAX_CONCURRENT)
     threading.Thread(target=periodic_refresh, daemon=True).start()
     asyncio.run(run_listener())
 
