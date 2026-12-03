@@ -1,4 +1,4 @@
-"""AI-connect Meme Trader V6.2 - read-only Solana token intelligence."""
+"""AI-connect Meme Trader V6.3 - read-only Solana token intelligence."""
 import os, time, json, asyncio, logging, threading, random
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -131,73 +131,106 @@ def authority_data(mint):
         return None, None, str(exc)
 
 
-def _fetch_account_batch(addresses):
-    """Fetch a small group of token accounts; split further if provider says 413."""
-    if not addresses:
-        return []
-    try:
-        result = rpc_call("getMultipleAccounts", [addresses, {"encoding":"jsonParsed", "commitment":"confirmed"}])
-        return (result or {}).get("value") or []
-    except Exception as exc:
-        if "413" in str(exc) and len(addresses) > 1:
-            middle = max(1, len(addresses) // 2)
-            return _fetch_account_batch(addresses[:middle]) + _fetch_account_batch(addresses[middle:])
-        raise
+def _fetch_token_account(address):
+    """Fetch one parsed token account. Individual requests avoid oversized batch responses."""
+    result = rpc_call("getAccountInfo", [address, {"encoding":"jsonParsed", "commitment":"confirmed"}])
+    return (result or {}).get("value")
 
 
-def holder_data(mint):
-    """Estimate top-10 owner concentration with small RPC batches and short cache."""
+def _is_direct_pair_link(token_account, parsed_owner, pair_address):
+    """Only mark exact address matches; never guess that a wallet is an LP or insider."""
+    if not pair_address:
+        return False
+    return token_account == pair_address or parsed_owner == pair_address
+
+
+def holder_data(mint, pair_address=None):
+    """Estimate largest identified owners; separately report exact pair-linked accounts.
+
+    This is an estimate from the 20 largest token accounts, not a complete beneficial-owner
+    census. A DEX pair address match is only a direct association, not general LP detection.
+    """
     now_mono = time.monotonic()
+    cache_key = f"{mint}:{pair_address or ''}"
     with HOLDER_CACHE_LOCK:
-        cached = HOLDER_CACHE.get(mint)
+        cached = HOLDER_CACHE.get(cache_key)
         if cached and now_mono - cached[0] < HOLDER_CACHE_TTL:
-            # Return a JSON-safe copy so callers cannot mutate the cache.
             return json.loads(json.dumps(cached[1]))
     try:
         largest = rpc_call("getTokenLargestAccounts", [mint, {"commitment":"confirmed"}])
-        values = ((largest or {}).get("value") or [])
+        values = ((largest or {}).get("value") or [])[:20]
         if not values:
-            result = (None, [], "No largest token accounts returned")
+            result = {"top10_pct":None,"raw_top10_pct":None,"top10_ex_pair_linked_pct":None,
+                      "holders":[],"status":"unavailable","error":"No largest token accounts returned",
+                      "accounts_checked":0,"accounts_expected":0,"pair_linked_accounts":[]}
         else:
-            addresses = [x.get("address") for x in values[:20] if x.get("address")]
-            accounts = []
-            for offset in range(0, len(addresses), RPC_BATCH_SIZE):
-                accounts.extend(_fetch_account_batch(addresses[offset:offset + RPC_BATCH_SIZE]))
             supply_result = rpc_call("getTokenSupply", [mint, {"commitment":"confirmed"}])
-            supply_info = (supply_result or {}).get("value") or {}
-            total_supply = int(supply_info.get("amount") or 0)
+            total_supply = int((((supply_result or {}).get("value") or {}).get("amount")) or 0)
             if total_supply <= 0:
-                result = (None, [], "Token supply unavailable")
-            else:
-                by_owner = {}
-                for entry, account in zip(values[:len(accounts)], accounts):
-                    try:
-                        info = (((account or {}).get("data") or {}).get("parsed") or {}).get("info") or {}
-                        owner = info.get("owner")
-                        amount = int(((info.get("tokenAmount") or {}).get("amount")) or (entry.get("amount") or 0))
-                        if owner:
-                            by_owner[owner] = by_owner.get(owner, 0) + amount
-                    except Exception:
+                raise RuntimeError("Token supply unavailable")
+            rows=[]
+            errors=[]
+            # One small account response per request avoids oversized getMultipleAccounts payloads.
+            for entry in values:
+                token_account = entry.get("address")
+                if not token_account:
+                    errors.append("Largest-account response omitted an address")
+                    continue
+                try:
+                    account = _fetch_token_account(token_account)
+                    if not account:
+                        errors.append("One largest token account was unavailable")
                         continue
-                if not by_owner:
-                    result = (None, [], "Owner addresses unavailable in parsed RPC response")
-                else:
-                    ranked = sorted(by_owner.items(), key=lambda kv: kv[1], reverse=True)
-                    top10_sum = sum(amount for _, amount in ranked[:10])
-                    pct = round((top10_sum / total_supply) * 100, 4)
-                    holders = [{"owner": owner, "estimated_percent": round(amount / total_supply * 100, 4)} for owner, amount in ranked[:10]]
-                    result = (pct, holders, "Estimate based on largest token accounts returned by RPC; not a complete holder census")
+                    info = (((account.get("data") or {}).get("parsed") or {}).get("info") or {})
+                    owner = info.get("owner")
+                    token_amount = int((((info.get("tokenAmount") or {}).get("amount")) or entry.get("amount") or 0))
+                    if not owner:
+                        errors.append("Parsed token account did not include its owner")
+                        continue
+                    rows.append({"token_account":token_account,"owner":owner,"amount":token_amount,
+                                 "pair_linked":_is_direct_pair_link(token_account, owner, pair_address)})
+                except Exception as exc:
+                    errors.append(str(exc))
+            # Never turn a partial sample into a confident concentration percentage.
+            if len(rows) != len(values):
+                result = {"top10_pct":None,"raw_top10_pct":None,"top10_ex_pair_linked_pct":None,
+                          "holders":[],"status":"partial","error":errors[0] if errors else "Incomplete account sample",
+                          "accounts_checked":len(rows),"accounts_expected":len(values),"pair_linked_accounts":[]}
+            else:
+                by_owner={}
+                for row in rows:
+                    key=row["owner"]
+                    if key not in by_owner:
+                        by_owner[key]={"amount":0,"pair_linked":False,"token_accounts":0}
+                    by_owner[key]["amount"] += row["amount"]
+                    by_owner[key]["pair_linked"] = by_owner[key]["pair_linked"] or row["pair_linked"]
+                    by_owner[key]["token_accounts"] += 1
+                ranked=sorted(by_owner.items(), key=lambda kv:kv[1]["amount"], reverse=True)
+                raw_top10=sum(v["amount"] for _,v in ranked[:10]) / total_supply * 100
+                # This removes only exact matches to the DEX pair address. It does not identify
+                # all vaults, bonding curves, program PDAs, team wallets, or beneficial owners.
+                non_pair=[(o,v) for o,v in ranked if not v["pair_linked"]]
+                ex_pair_top10=sum(v["amount"] for _,v in non_pair[:10]) / total_supply * 100
+                pair_linked=[o for o,v in ranked if v["pair_linked"]]
+                holders=[{"owner":o,"estimated_percent":round(v["amount"]/total_supply*100,4),
+                          "token_accounts_in_sample":v["token_accounts"],
+                          "classification":"direct_pair_address_match" if v["pair_linked"] else "unclassified_owner"}
+                         for o,v in ranked[:10]]
+                result={"top10_pct":round(ex_pair_top10,4),"raw_top10_pct":round(raw_top10,4),
+                        "top10_ex_pair_linked_pct":round(ex_pair_top10,4),"holders":holders,
+                        "status":"available","error":"Estimate from 20 largest token accounts; only exact DEX pair-address matches excluded. Not a complete holder or beneficial-owner census.",
+                        "accounts_checked":len(rows),"accounts_expected":len(values),"pair_linked_accounts":pair_linked}
         with HOLDER_CACHE_LOCK:
-            HOLDER_CACHE[mint] = (time.monotonic(), result)
-        return result
+            HOLDER_CACHE[cache_key]=(time.monotonic(),result)
+        return json.loads(json.dumps(result))
     except Exception as exc:
-        logging.warning("Holder check failed for %s: %s", mint, exc)
-        result = (None, [], str(exc))
-        # Briefly cache failures to prevent hammering a rate-limited endpoint.
+        logging.warning("Holder check failed for %s: %s", mint, str(exc).split("https://",1)[0].strip())
+        result={"top10_pct":None,"raw_top10_pct":None,"top10_ex_pair_linked_pct":None,
+                "holders":[],"status":"unavailable","error":str(exc),"accounts_checked":0,
+                "accounts_expected":0,"pair_linked_accounts":[]}
         with HOLDER_CACHE_LOCK:
-            HOLDER_CACHE[mint] = (time.monotonic(), result)
+            HOLDER_CACHE[cache_key]=(time.monotonic(),result)
         return result
-
 
 def watchlist_data(holders):
     wallets = [x.strip() for x in os.getenv("SMART_MONEY_WALLETS", "").split(",") if x.strip()]
@@ -240,16 +273,18 @@ def dex_data(mint):
 
 
 def guardian_messages(item):
-    messages = []
+    messages=[]
     if item.get("mint_authority") is True: messages.append("Mint authority is active; additional tokens may be minted.")
     elif item.get("mint_authority") is None: messages.append("Mint authority could not be verified.")
     if item.get("freeze_authority") is True: messages.append("Freeze authority is active; token accounts may be frozen.")
     elif item.get("freeze_authority") is None: messages.append("Freeze authority could not be verified.")
-    if item.get("top10_pct") is None: messages.append("Top-holder concentration could not be verified.")
+    if item.get("holder_data_status") != "available": messages.append("Holder sample is incomplete or unavailable; concentration is not verified.")
+    if item.get("pair_linked_accounts"): messages.append("One or more largest owners exactly match the DEX pair address; this is a direct address match, not full liquidity-pool identification.")
+    if item.get("liquidity_usd") is not None and float(item.get("liquidity_usd") or 0) <= 0: messages.append("DEX reports zero or unavailable USD liquidity; a verified pair does not guarantee usable liquidity.")
+    if item.get("pair_timestamp_status") == "future_or_invalid": messages.append("DEX pair creation timestamp is in the future or invalid; age data is not trusted.")
     if item.get("smart_money_data_status") == "watchlist_not_configured": messages.append("No public wallet watchlist configured; wallet overlap is not assessed.")
     if item.get("rugcheck_status") != "available": messages.append("RugCheck data unavailable; this is not a safety pass.")
     return messages
-
 
 def enrich(mint, previous=None):
     item = dict(previous or {})
@@ -262,14 +297,28 @@ def enrich(mint, previous=None):
         item["dex_status"] = "lookup_error"; item["dex_error"] = str(exc)
     mint_active, freeze_active, authority_error = authority_data(mint)
     item.update({"mint_authority":mint_active, "freeze_authority":freeze_active, "authority_error":authority_error})
-    top10, holders, holder_error = holder_data(mint)
-    item.update({"top10_pct":top10, "top_holders":holders, "holder_data_status":"available" if top10 is not None else "unavailable", "holder_error":holder_error})
+    pair_address=item.get("pair_address")
+    h=holder_data(mint, pair_address)
+    holders=h.get("holders") or []
+    item.update({"top10_pct":h.get("top10_pct"), "raw_top10_pct":h.get("raw_top10_pct"),
+                 "top10_ex_pair_linked_pct":h.get("top10_ex_pair_linked_pct"),
+                 "top_holders":holders, "holder_data_status":h.get("status"),
+                 "holder_error":h.get("error"), "holder_accounts_checked":h.get("accounts_checked"),
+                 "holder_accounts_expected":h.get("accounts_expected"),
+                 "pair_linked_accounts":h.get("pair_linked_accounts") or []})
     matches, watch_status = watchlist_data(holders)
     item.update({"watchlist_matches":matches, "watchlist_match_count":len(matches), "smart_money_data_status":watch_status, "verified_smart_money_score":0, "smart_money_note":"Watchlist overlap is not proof of profitability or trading skill."})
     rug_score, risks, rug_status = rugcheck(mint)
     item.update({"rugcheck_score":rug_score, "rugcheck_risks":risks, "rugcheck_status":rug_status, "rugcheck_critical_risks":[x for x in risks if str(x.get("level", "")).lower() in ("danger", "critical")], "critical_security_failure":any(str(x.get("level", "")).lower() in ("danger", "critical") for x in risks)})
     item.setdefault("narrative_score", 0); item.setdefault("graduation_score", 0)
-    item["data_note"] = "Unknown data is not treated as safe. Holder concentration is an estimate from largest RPC token accounts, not a complete census."
+    # Validate DEX pair creation time; future timestamps are not used as token-age evidence.
+    created=item.get("created_at")
+    try:
+        created_seconds=float(created)/1000 if float(created)>10_000_000_000 else float(created)
+        item["pair_timestamp_status"] = "future_or_invalid" if created_seconds > time.time()+300 or created_seconds <= 0 else "valid"
+    except (TypeError, ValueError):
+        item["pair_timestamp_status"] = "unknown"
+    item["data_note"] = "Holder concentration is an estimate from the 20 largest token accounts. Only exact matches to the DEX pair address are excluded from the ex-pair estimate; other pools, vaults, PDAs, insiders and beneficial ownership are not identified."
     item["guardian_diagnostics"] = guardian_messages(item)
     item["scoring"] = score_token(item)
     item["updated_at"] = now()
@@ -342,7 +391,7 @@ def periodic_refresh():
 def start():
     os.makedirs(DATA_DIR, exist_ok=True)
     update_status(scanner="starting", pumpportal="connecting", watched_wallet_count=len([x for x in os.getenv("SMART_MONEY_WALLETS", "").split(",") if x.strip()]))
-    logging.info("Starting read-only V6.2 scanner; DB=%s; RPC provider configured=%s; RPC batch size=%s; RPC concurrency=%s", DB, bool(os.getenv("SOLANA_RPC_URL")), RPC_BATCH_SIZE, RPC_MAX_CONCURRENT)
+    logging.info("Starting read-only V6.3 scanner; DB=%s; RPC provider configured=%s; RPC batch size=%s; RPC concurrency=%s", DB, bool(os.getenv("SOLANA_RPC_URL")), RPC_BATCH_SIZE, RPC_MAX_CONCURRENT)
     threading.Thread(target=periodic_refresh, daemon=True).start()
     asyncio.run(run_listener())
 
