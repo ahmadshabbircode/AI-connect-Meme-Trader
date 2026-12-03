@@ -1,6 +1,8 @@
+"""AI-connect Meme Trader V6.1 - read-only Solana token intelligence."""
 import os, time, json, asyncio, logging, threading
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
+
 import requests
 import websockets
 from dotenv import load_dotenv
@@ -11,292 +13,272 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 DB = os.getenv("TOKEN_DB_PATH", os.path.join(DATA_DIR, "tokens.json"))
-HEARTBEAT = os.path.join(DATA_DIR, "scanner_status.json")
+STATUS_FILE = os.path.join(DATA_DIR, "scanner_status.json")
 DEX = "https://api.dexscreener.com/latest/dex/tokens/"
 RUG = "https://api.rugcheck.xyz/v1/tokens/{}/report/summary"
 RPC = os.getenv("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
-WS_URL = "wss://pumpportal.fun/api/data"
+PUMPPORTAL_WS = "wss://pumpportal.fun/api/data"
+TIMEOUT = float(os.getenv("HTTP_TIMEOUT_SECONDS", "15"))
+MAX_WORKERS = max(1, min(12, int(os.getenv("SCANNER_WORKERS", "4"))))
+POOL = ThreadPoolExecutor(max_workers=MAX_WORKERS)
 LOCK = threading.RLock()
 SEEN_LOCK = threading.Lock()
 SEEN = set()
-POOL = ThreadPoolExecutor(max_workers=max(2, int(os.getenv("SCANNER_WORKERS", "5"))))
-WATCHLIST = {x.strip() for x in os.getenv("SMART_MONEY_WALLETS", "").split(",") if x.strip()}
 SESSION = requests.Session()
 
-def now():
-    return datetime.now(timezone.utc).isoformat()
 
-def ensure_data_dir():
-    os.makedirs(DATA_DIR, exist_ok=True)
+def now(): return datetime.now(timezone.utc).isoformat()
 
-def write_json_atomic(path, value):
+
+def _atomic_json(path, value):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(value, f, indent=2)
-    os.replace(tmp, path)
+    temp = path + ".tmp"
+    with open(temp, "w", encoding="utf-8") as f: json.dump(value, f, indent=2)
+    os.replace(temp, path)
+
 
 def load_db():
     try:
-        ensure_data_dir()
         with LOCK:
-            if not os.path.exists(DB):
-                return {}
+            if not os.path.exists(DB): return {}
             with open(DB, "r", encoding="utf-8") as f:
-                value = json.load(f)
-            return value if isinstance(value, dict) else {}
+                obj = json.load(f)
+            return obj if isinstance(obj, dict) else {}
     except Exception as exc:
-        logging.warning("Database read failed: %s", exc)
+        logging.warning("Could not read token database: %s", exc)
         return {}
 
+
 def save_db(db):
-    write_json_atomic(DB, db)
+    with LOCK: _atomic_json(DB, db)
 
-def status_update(**fields):
-    ensure_data_dir()
-    current = {}
+
+def update_status(**changes):
+    os.makedirs(DATA_DIR, exist_ok=True)
     try:
-        if os.path.exists(HEARTBEAT):
-            with open(HEARTBEAT, "r", encoding="utf-8") as f:
-                current = json.load(f)
-    except Exception:
-        current = {}
-    current.update(fields)
-    current["updated_at"] = now()
-    try:
-        write_json_atomic(HEARTBEAT, current)
-    except Exception as exc:
-        logging.warning("Guardian status write failed: %s", exc)
+        with LOCK:
+            current = {}
+            if os.path.exists(STATUS_FILE):
+                with open(STATUS_FILE, "r", encoding="utf-8") as f: current = json.load(f)
+            current.update(changes)
+            current["heartbeat_at"] = now()
+            _atomic_json(STATUS_FILE, current)
+    except Exception as exc: logging.warning("Status update failed: %s", exc)
 
-def rpc_call(method, params):
-    payload = {"jsonrpc":"2.0","id":1,"method":method,"params":params}
-    response = SESSION.post(RPC, json=payload, timeout=15)
-    response.raise_for_status()
-    body = response.json()
-    if body.get("error"):
-        raise RuntimeError(str(body["error"]))
-    return body.get("result")
 
-def token_authorities(mint):
+def rpc_call(method, params, attempts=4):
+    payload = {"jsonrpc":"2.0", "id":1, "method":method, "params":params}
+    last = None
+    for attempt in range(attempts):
+        try:
+            response = SESSION.post(RPC, json=payload, timeout=TIMEOUT)
+            if response.status_code == 429 or response.status_code >= 500:
+                raise requests.HTTPError(f"RPC HTTP {response.status_code}")
+            response.raise_for_status()
+            body = response.json()
+            if body.get("error"): raise RuntimeError(str(body["error"]))
+            return body.get("result")
+        except Exception as exc:
+            last = exc
+            if attempt < attempts - 1: time.sleep(min(8, 1.5 * (2 ** attempt)))
+    raise RuntimeError(str(last))
+
+
+def authority_data(mint):
+    """Return active authority booleans. True=active, False=revoked, None=unknown."""
     try:
         result = rpc_call("getAccountInfo", [mint, {"encoding":"jsonParsed"}])
         value = (result or {}).get("value")
-        if not value:
-            return None, None
-        info = value.get("data", {}).get("parsed", {}).get("info", {})
-        return info.get("mintAuthority") is None, info.get("freezeAuthority") is None
+        if not value: return None, None, "Mint account not found"
+        parsed = (((value.get("data") or {}).get("parsed") or {}).get("info") or {})
+        # The parsed mint authority fields are null after revocation. Do not invert these.
+        if "mintAuthority" not in parsed or "freezeAuthority" not in parsed:
+            return None, None, "RPC did not return parsed mint authority fields"
+        mint_active = parsed.get("mintAuthority") is not None
+        freeze_active = parsed.get("freezeAuthority") is not None
+        return mint_active, freeze_active, None
     except Exception as exc:
-        logging.info("RPC authority lookup unavailable for %s: %s", mint, exc)
-        return None, None
+        logging.warning("RPC authority check failed for %s: %s", mint, exc)
+        return None, None, str(exc)
 
-def holder_intelligence(mint):
-    """Estimate top-10 owner concentration; aggregates largest token accounts by owner."""
+
+def holder_data(mint):
+    """Estimate concentration from the largest 20 token accounts; unknown on RPC failure."""
     try:
         largest = rpc_call("getTokenLargestAccounts", [mint, {"commitment":"confirmed"}])
-        entries = (largest or {}).get("value") or []
+        values = ((largest or {}).get("value") or [])
+        if not values: return None, [], "No largest token accounts returned"
+        addresses = [x.get("address") for x in values if x.get("address")]
+        accounts_result = rpc_call("getMultipleAccounts", [addresses, {"encoding":"jsonParsed", "commitment":"confirmed"}])
+        accounts = (accounts_result or {}).get("value") or []
         supply_result = rpc_call("getTokenSupply", [mint, {"commitment":"confirmed"}])
         supply_info = (supply_result or {}).get("value") or {}
-        supply = int(supply_info.get("amount") or 0)
-        if not entries or supply <= 0:
-            return {"top10_pct": None, "top_holders": [], "holder_data_status":"unavailable"}
-        addresses = [x.get("address") for x in entries if x.get("address")]
-        accounts = rpc_call("getMultipleAccounts", [addresses, {"encoding":"jsonParsed","commitment":"confirmed"}])
-        values = (accounts or {}).get("value") or []
+        total_supply = int(supply_info.get("amount") or 0)
+        if total_supply <= 0: return None, [], "Token supply unavailable"
         by_owner = {}
-        for entry, account in zip(entries, values):
-            if not account:
-                continue
-            info = account.get("data", {}).get("parsed", {}).get("info", {})
-            owner = info.get("owner")
-            amount = int((info.get("tokenAmount") or {}).get("amount") or entry.get("amount") or 0)
-            if owner:
-                by_owner[owner] = by_owner.get(owner, 0) + amount
+        for entry, account in zip(values, accounts):
+            try:
+                info = (((account or {}).get("data") or {}).get("parsed") or {}).get("info") or {}
+                owner = info.get("owner")
+                amount = int(((info.get("tokenAmount") or {}).get("amount")) or ((entry.get("amount")) or 0))
+                if owner: by_owner[owner] = by_owner.get(owner, 0) + amount
+            except Exception: continue
+        if not by_owner: return None, [], "Owner addresses unavailable in parsed RPC response"
         ranked = sorted(by_owner.items(), key=lambda kv: kv[1], reverse=True)
-        top10 = ranked[:10]
-        pct = sum(amount for _, amount in top10) / supply * 100
-        return {
-            "top10_pct": round(pct, 3),
-            "top_holders": [{"owner": owner, "pct": round(amount / supply * 100, 3)} for owner, amount in top10],
-            "holder_data_status":"verified_rpc"
-        }
+        top10_sum = sum(amount for _, amount in ranked[:10])
+        pct = round((top10_sum / total_supply) * 100, 4)
+        holders = [{"owner": owner, "estimated_percent": round(amount / total_supply * 100, 4)} for owner, amount in ranked[:10]]
+        return pct, holders, "Estimate based on largest token accounts returned by RPC; not a complete holder census"
     except Exception as exc:
-        logging.info("Holder analysis unavailable for %s: %s", mint, exc)
-        return {"top10_pct": None, "top_holders": [], "holder_data_status":"unavailable", "holder_error":str(exc)[:180]}
+        logging.warning("Holder check failed for %s: %s", mint, exc)
+        return None, [], str(exc)
 
-def smart_money_intelligence(holder_data):
-    holders = holder_data.get("top_holders") or []
-    matches = [h for h in holders if h.get("owner") in WATCHLIST]
-    return {
-        "watchlist_matches": matches,
-        "watchlist_match_count": len(matches),
-        "smart_money_data_status": "configured_watchlist" if WATCHLIST else "watchlist_not_configured",
-        "verified_smart_money_score": min(20, len(matches) * 5) if WATCHLIST else 0,
-        "smart_money_note": "Watchlist overlap only; this does not prove wallet profitability or trading skill."
-    }
 
-def rugcheck_data(mint):
+def watchlist_data(holders):
+    wallets = [x.strip() for x in os.getenv("SMART_MONEY_WALLETS", "").split(",") if x.strip()]
+    if not wallets: return [], "watchlist_not_configured"
+    owners = {x.get("owner") for x in holders}
+    matches = sorted(set(wallets) & owners)
+    return matches, "checked_largest_identified_owners"
+
+
+def rugcheck(mint):
     try:
         headers = {}
         key = os.getenv("RUGCHECK_API_KEY")
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-        response = SESSION.get(RUG.format(mint), headers=headers, timeout=15)
-        if response.status_code != 200:
-            return {"rugcheck_score":None, "rugcheck_status":f"http_{response.status_code}", "rugcheck_risks":[]}
-        body = response.json()
+        if key: headers["Authorization"] = f"Bearer {key}"
+        r = SESSION.get(RUG.format(mint), headers=headers, timeout=TIMEOUT)
+        if r.status_code != 200: return None, [], f"HTTP {r.status_code}"
+        body = r.json()
         risks = body.get("risks") or []
-        severe = []
+        normalized = []
         for risk in risks:
-            level = str(risk.get("level") or risk.get("severity") or "").lower()
-            if level in ("danger", "critical"):
-                severe.append(risk)
-        return {
-            "rugcheck_score": body.get("score"),
-            "rugcheck_status":"available",
-            "rugcheck_risks": risks[:30],
-            "rugcheck_critical_risks": severe,
-        }
-    except Exception as exc:
-        return {"rugcheck_score":None, "rugcheck_status":"unavailable", "rugcheck_risks":[], "rugcheck_error":str(exc)[:180]}
+            if isinstance(risk, dict): normalized.append({"name":risk.get("name"), "level":risk.get("level"), "description":risk.get("description")})
+        score = body.get("score")
+        return score, normalized, "available"
+    except Exception as exc: return None, [], str(exc)
+
 
 def dex_data(mint):
-    response = SESSION.get(DEX + mint, timeout=15)
-    response.raise_for_status()
-    pairs = [p for p in (response.json().get("pairs") or []) if p.get("chainId") == "solana"]
-    if not pairs:
-        return None
-    pair = max(pairs, key=lambda p: (p.get("liquidity") or {}).get("usd") or 0)
-    h1 = pair.get("txns", {}).get("h1", {})
-    buys, sells = h1.get("buys") or 0, h1.get("sells") or 0
-    liq = (pair.get("liquidity") or {}).get("usd") or 0
-    vol = (pair.get("volume") or {}).get("h1") or 0
-    activity = (4 if liq >= 10000 else 0) + (4 if buys > sells and buys+sells >= 10 else 0)
-    activity += (3 if vol > 0 and liq > 0 and vol/liq < 20 else 0) + (4 if buys+sells >= 30 else 0)
+    r = SESSION.get(DEX + mint, timeout=TIMEOUT)
+    r.raise_for_status()
+    pairs = [p for p in (r.json().get("pairs") or []) if p.get("chainId") == "solana"]
+    if not pairs: return None
+    pair = max(pairs, key=lambda p: ((p.get("liquidity") or {}).get("usd") or 0))
+    tx = (pair.get("txns") or {}).get("h1") or {}
+    volume = (pair.get("volume") or {}).get("h1") or 0
+    buys, sells = tx.get("buys") or 0, tx.get("sells") or 0
+    liquidity = (pair.get("liquidity") or {}).get("usd") or 0
+    activity = (4 if liquidity >= 10000 else 0) + (4 if buys > sells and buys+sells >= 10 else 0) + (3 if volume > 0 and liquidity > 0 and volume/liquidity < 20 else 0) + (4 if buys+sells >= 30 else 0)
     base = pair.get("baseToken") or {}
-    return {
-        "mint":mint, "pair_address":pair.get("pairAddress"), "dex_id":pair.get("dexId"),
-        "url":pair.get("url"), "price_usd":pair.get("priceUsd"),
-        "liquidity_usd":liq, "market_cap":pair.get("marketCap") or pair.get("fdv"),
-        "volume_h1":vol, "buys_h1":buys, "sells_h1":sells,
-        "base_name":base.get("name"), "symbol":base.get("symbol"),
-        "created_at":pair.get("pairCreatedAt"), "organic_activity_score":min(15, activity)
-    }
+    return {"pair_address":pair.get("pairAddress"), "dex_id":pair.get("dexId"), "url":pair.get("url"), "price_usd":pair.get("priceUsd"), "liquidity_usd":liquidity, "market_cap":pair.get("marketCap") or pair.get("fdv"), "volume_h1":volume, "buys_h1":buys, "sells_h1":sells, "base_name":base.get("name"), "symbol":base.get("symbol"), "created_at":pair.get("pairCreatedAt"), "organic_activity_score":min(15, activity)}
 
-def diagnose(item):
-    issues = []
-    if item.get("mint_authority") is True: issues.append("Mint authority is still active.")
-    if item.get("freeze_authority") is True: issues.append("Freeze authority is still active.")
-    if item.get("top10_pct") is None: issues.append("Top-holder concentration could not be verified.")
-    elif item["top10_pct"] >= 35: issues.append("Top 10 owners hold at least 35% of supply.")
-    elif item["top10_pct"] >= 20: issues.append("Top 10 owners hold at least 20% of supply.")
-    if item.get("rugcheck_status") != "available": issues.append("RugCheck data unavailable; risk review is incomplete.")
-    if item.get("rugcheck_critical_risks"): issues.append("RugCheck reported critical/danger risks.")
-    if item.get("smart_money_data_status") == "watchlist_not_configured":
-        issues.append("No user-supplied wallet watchlist configured; smart-money overlap is not assessed.")
-    if not issues: issues.append("No configured high-severity checks triggered; this is not a safety guarantee.")
-    return issues
 
-def enrich(mint):
-    data = dex_data(mint)
-    if not data:
-        return None
-    mint_auth, freeze_auth = token_authorities(mint)
-    holders = holder_intelligence(mint)
-    smart = smart_money_intelligence(holders)
-    rug = rugcheck_data(mint)
-    data.update({
-        "mint_authority":mint_auth, "freeze_authority":freeze_auth,
-        "critical_security_failure":bool(rug.get("rugcheck_critical_risks")),
-        "narrative_score":0, "graduation_score":0,
-        "data_note":"Unknown data is not treated as safe. Wallet watchlist overlap is not proof of profitability.",
-    })
-    data.update(holders)
-    data.update(smart)
-    data.update(rug)
-    data["guardian_diagnostics"] = diagnose(data)
-    data["scoring"] = score_token(data)
-    data["updated_at"] = now()
-    return data
+def guardian_messages(item):
+    messages = []
+    if item.get("mint_authority") is True: messages.append("Mint authority is active; additional tokens may be minted.")
+    elif item.get("mint_authority") is None: messages.append("Mint authority could not be verified.")
+    if item.get("freeze_authority") is True: messages.append("Freeze authority is active; token accounts may be frozen.")
+    elif item.get("freeze_authority") is None: messages.append("Freeze authority could not be verified.")
+    if item.get("top10_pct") is None: messages.append("Top-holder concentration could not be verified.")
+    if item.get("smart_money_data_status") == "watchlist_not_configured": messages.append("No public wallet watchlist configured; wallet overlap is not assessed.")
+    if item.get("rugcheck_status") != "available": messages.append("RugCheck data unavailable; this is not a safety pass.")
+    return messages
+
+
+def enrich(mint, previous=None):
+    item = dict(previous or {})
+    item["mint"] = mint
+    try:
+        dex = dex_data(mint)
+        if dex: item.update(dex); item["dex_status"] = "verified_pair"
+        else: item["dex_status"] = "pending_pair"
+    except Exception as exc:
+        item["dex_status"] = "lookup_error"; item["dex_error"] = str(exc)
+    mint_active, freeze_active, authority_error = authority_data(mint)
+    item.update({"mint_authority":mint_active, "freeze_authority":freeze_active, "authority_error":authority_error})
+    top10, holders, holder_error = holder_data(mint)
+    item.update({"top10_pct":top10, "top_holders":holders, "holder_data_status":"available" if top10 is not None else "unavailable", "holder_error":holder_error})
+    matches, watch_status = watchlist_data(holders)
+    item.update({"watchlist_matches":matches, "watchlist_match_count":len(matches), "smart_money_data_status":watch_status, "verified_smart_money_score":0, "smart_money_note":"Watchlist overlap is not proof of profitability or trading skill."})
+    rug_score, risks, rug_status = rugcheck(mint)
+    item.update({"rugcheck_score":rug_score, "rugcheck_risks":risks, "rugcheck_status":rug_status, "rugcheck_critical_risks":[x for x in risks if str(x.get("level", "")).lower() in ("danger", "critical")], "critical_security_failure":any(str(x.get("level", "")).lower() in ("danger", "critical") for x in risks)})
+    item.setdefault("narrative_score", 0); item.setdefault("graduation_score", 0)
+    item["data_note"] = "Unknown data is not treated as safe. Holder concentration is an estimate from largest RPC token accounts, not a complete census."
+    item["guardian_diagnostics"] = guardian_messages(item)
+    item["scoring"] = score_token(item)
+    item["updated_at"] = now()
+    return item
+
 
 def process_mint(mint):
+    if not isinstance(mint, str) or not mint.strip(): return
+    mint = mint.strip()
     try:
-        item = enrich(mint)
-        if not item:
-            logging.info("No Solana DEX pair found yet for %s", mint)
-            return
-        with LOCK:
-            db = load_db()
-            db[mint] = item
-            save_db(db)
-        logging.info("Updated %s score=%s top10=%s%% watchlist_matches=%s",
-                     mint, item["scoring"]["total"], item.get("top10_pct"),
-                     item.get("watchlist_match_count", 0))
-        status_update(last_token_at=now(), last_token=mint, last_error=None)
+        db = load_db()
+        previous = db.get(mint, {})
+        # Save a record immediately, even when DEX Screener has not indexed a pair.
+        if not previous:
+            previous = {"mint":mint, "base_name":"Pending metadata", "symbol":"—", "dex_status":"pending_pair", "scoring":{"total":0,"decision":"PENDING"}, "discovered_at":now()}
+            db[mint] = previous; save_db(db)
+        item = enrich(mint, previous)
+        db = load_db(); db[mint] = item; save_db(db)
+        update_status(last_token_at=item["updated_at"], last_enriched_mint=mint, last_error=None)
+        logging.info("Updated %s dex=%s score=%s", mint, item.get("dex_status"), item.get("scoring", {}).get("total"))
     except Exception as exc:
         logging.exception("Token processing failed for %s", mint)
-        status_update(last_error=str(exc)[:300], last_error_at=now())
+        update_status(last_error=f"{mint}: {exc}")
     finally:
-        with SEEN_LOCK:
-            SEEN.discard(mint)
+        with SEEN_LOCK: SEEN.discard(mint)
+
 
 def submit_mint(mint):
-    if not isinstance(mint, str) or not mint.strip():
-        return
+    if not isinstance(mint, str) or not mint.strip(): return
     mint = mint.strip()
     with SEEN_LOCK:
         if mint in SEEN: return
         SEEN.add(mint)
-    try:
-        POOL.submit(process_mint, mint)
+    try: POOL.submit(process_mint, mint)
     except Exception:
         with SEEN_LOCK: SEEN.discard(mint)
-        logging.exception("Could not queue mint %s", mint)
+        logging.exception("Could not queue token %s", mint)
+
 
 async def run_listener():
-    delay = 5
     while True:
         try:
-            async with websockets.connect(WS_URL, ping_interval=20, ping_timeout=20, close_timeout=10) as ws:
+            async with websockets.connect(PUMPPORTAL_WS, ping_interval=20, ping_timeout=20, close_timeout=10) as ws:
                 await ws.send(json.dumps({"method":"subscribeNewToken"}))
+                update_status(pumpportal="connected", scanner="running", last_error=None)
                 logging.info("Connected to PumpPortal new-token feed")
-                status_update(pumpportal="connected", connected_at=now(), last_error=None)
-                delay = 5
                 async for raw in ws:
+                    update_status(pumpportal="connected", scanner="running")
                     try:
-                        msg = json.loads(raw)
-                        if msg.get("mint"): submit_mint(msg["mint"])
-                    except Exception:
-                        logging.exception("PumpPortal message processing failed")
-        except asyncio.CancelledError:
-            raise
+                        message = json.loads(raw)
+                        if message.get("mint"): submit_mint(message["mint"])
+                    except Exception: logging.exception("Could not process PumpPortal message")
+        except asyncio.CancelledError: raise
         except Exception as exc:
-            logging.warning("PumpPortal disconnected: %s", exc)
-            status_update(pumpportal="disconnected", last_error=str(exc)[:300], last_error_at=now())
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 60)
+            update_status(pumpportal="reconnecting", scanner="running", last_error=str(exc))
+            logging.warning("PumpPortal disconnected: %s; reconnecting shortly", exc)
+            await asyncio.sleep(8)
 
-def heartbeat_loop():
-    while True:
-        status_update(scanner="running", heartbeat_at=now(), db_path=DB,
-                      watchlist_configured=bool(WATCHLIST), watched_wallet_count=len(WATCHLIST))
-        time.sleep(20)
 
 def periodic_refresh():
-    interval = max(60, int(os.getenv("SCAN_INTERVAL_SECONDS", "180")))
+    interval = max(45, int(os.getenv("SCAN_INTERVAL_SECONDS", "180")))
     while True:
         time.sleep(interval)
+        update_status(scanner="running")
         try:
-            for mint in list(load_db().keys())[:50]:
-                submit_mint(mint)
-        except Exception:
-            logging.exception("Periodic refresh failed")
+            for mint in list(load_db().keys())[:80]: submit_mint(mint)
+        except Exception: logging.exception("Periodic refresh failed")
+
 
 def start():
-    ensure_data_dir()
-    logging.info("Starting V6 read-only scanner; DB=%s", DB)
-    threading.Thread(target=heartbeat_loop, daemon=True).start()
+    os.makedirs(DATA_DIR, exist_ok=True)
+    update_status(scanner="starting", pumpportal="connecting", watched_wallet_count=len([x for x in os.getenv("SMART_MONEY_WALLETS", "").split(",") if x.strip()]))
+    logging.info("Starting read-only V6.1 scanner; DB=%s; RPC=%s", DB, RPC)
     threading.Thread(target=periodic_refresh, daemon=True).start()
     asyncio.run(run_listener())
 
-if __name__ == "__main__":
-    start()
+if __name__ == "__main__": start()
