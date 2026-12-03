@@ -2,7 +2,7 @@ import os, time, json, threading, logging
 from datetime import datetime, timezone
 import requests
 from dotenv import load_dotenv
-from app.scoring import score_token
+from scoring import score_token
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
